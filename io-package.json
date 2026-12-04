@@ -153,6 +153,7 @@
     "readme": "https://github.com/AlanSRU/ioBroker.blustream-mfp/blob/main/README.md",
     "loglevel": "info",
     "mode": "daemon",
+    "declareUsedResources": true,
     "type": "multimedia",
     "compact": true,
     "connectionType": "local",

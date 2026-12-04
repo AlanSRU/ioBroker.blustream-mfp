@@ -3,6 +3,7 @@
 const utils = require('@iobroker/adapter-core');
 const net = require('node:net');
 const { MatrixStatusParser } = require('./lib/statusParser');
+const { registerUsedResource } = require('./lib/usedResources');
 
 // Telnet IAC (Interpret As Command) constants
 const IAC = 255; // Interpret As Command
@@ -2145,6 +2146,7 @@ class BlustreamAdapter extends utils.Adapter {
 
             this.serialPort.on('open', () => {
                 this.log.info('Serial port opened');
+                registerUsedResource(this, 'serialPort', { port: portPath, baudRate }).catch(() => {});
                 this.connected = true;
                 this.setStateAsync('info.connection', true, true);
                 this.startPolling();
