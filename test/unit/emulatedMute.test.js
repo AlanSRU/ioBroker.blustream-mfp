@@ -52,7 +52,7 @@ function makeAdapter(initialStates = {}) {
         _emulatedMuted: null,
         _emulatedMuteAt: 0,
         log: { debug() {}, info() {}, warn() {}, error() {} },
-        setStateAsync: (id, val) => {
+        setState: (id, val) => {
             state[id] = val;
             return Promise.resolve();
         },

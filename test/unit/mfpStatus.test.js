@@ -48,7 +48,7 @@ function replay(text, modelKey) {
         modelDef: MODEL_DEFINITIONS[modelKey],
         commandQueue: [],
         log: { debug() {}, info() {}, warn() {}, error() {} },
-        setStateAsync: (id, val) => {
+        setState: (id, val) => {
             state[id] = val;
             return Promise.resolve();
         },

@@ -9,6 +9,8 @@
 
 **Tests:** ![Test and Release](https://github.com/AlanSRU/ioBroker.blustream-mfp/workflows/Test%20and%20Release/badge.svg)
 
+**This adapter uses Sentry libraries to automatically report exceptions and code errors to the developers.** For more details and instructions on disabling error reporting, please refer to the [Sentry-Plugin Documentation](https://github.com/ioBroker/plugin-sentry#plugin-sentry)! Use of Sentry reporting starts with js-controller 3.0.
+
 ## Blustream AV Switcher adapter for ioBroker
 
 Control Blustream AMF/MFP/WMF series AV presentation switchers via RS232 serial or IP/Telnet connection.
@@ -120,6 +122,13 @@ The adapter creates states dynamically based on the selected device model. Commo
 | HDBaseT | - | - | - | Yes | - | - | Yes | Yes |
 | PoC (per output) | - | - | - | - | - | - | Yes | Yes |
 
+## Messages for scripts and AI agents
+
+The adapter answers the message `help` (`sendTo('blustream-mfp.0', 'help', {})`) with an English description of the
+adapter and its states for AI agents (e.g. pi-agent) and script authors. The answer also lists all commands, each
+with `write` showing whether it changes something. `help` is the only command: the device is controlled through
+the states above.
+
 ## Troubleshooting
 
 ### Connection Issues
@@ -144,6 +153,9 @@ Enable debug logging in the ioBroker admin to see detailed communication with th
 	### __WORK IN PROGRESS__
 -->
 ### __WORK IN PROGRESS__
+* (Alan Paris) Added error reporting via Sentry (can be switched off, see README)
+* (Alan Paris) Updated @iobroker/adapter-core to 3.5.0, which is tested with js-controller 8
+* (Alan Paris) Added the message "help": a description of the adapter and its states for AI agents (e.g. pi-agent), and common.supportedMessages.help
 * (@GermanBluefox) In serial mode, the used serial port is reported to js-controller 8, which warns when a port is used twice
 
 ### 0.5.6 (2026-10-15)

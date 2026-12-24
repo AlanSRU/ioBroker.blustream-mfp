@@ -3,6 +3,19 @@
     "name": "blustream-mfp",
     "version": "0.5.6",
     "news": {
+      "NEXT": {
+        "en": "Added error reporting via Sentry (can be switched off, see README)\nUpdated @iobroker/adapter-core to 3.5.0, which is tested with js-controller 8\nAdded the message \"help\": a description of the adapter and its states for AI agents (e.g. pi-agent), and common.supportedMessages.help\nIn serial mode, the used serial port is reported to js-controller 8, which warns when a port is used twice",
+        "de": "Fehlerberichte über Sentry hinzugefügt (abschaltbar, siehe README)\n@iobroker/adapter-core auf 3.5.0 aktualisiert, das mit js-controller 8 getestet ist\nNachricht „help“ hinzugefügt: eine Beschreibung des Adapters und seiner Zustände für KI-Agenten (z. B. pi-agent), sowie common.supportedMessages.help\nIm seriellen Modus wird die verwendete serielle Schnittstelle an js-controller 8 gemeldet, der warnt, wenn eine Schnittstelle doppelt verwendet wird",
+        "ru": "Добавлена отправка отчётов об ошибках через Sentry (можно отключить, см. README)\n@iobroker/adapter-core обновлён до версии 3.5.0, протестированной с js-controller 8\nДобавлено сообщение «help»: описание адаптера и его состояний для ИИ-агентов (например, pi-agent), а также common.supportedMessages.help\nВ последовательном режиме используемый последовательный порт сообщается js-controller 8, который предупреждает, если порт используется дважды",
+        "pt": "Adicionado o envio de relatórios de erros através do Sentry (pode ser desativado, ver README)\n@iobroker/adapter-core atualizado para a versão 3.5.0, testada com o js-controller 8\nAdicionada a mensagem \"help\": uma descrição do adaptador e dos seus estados para agentes de IA (por exemplo, pi-agent), e common.supportedMessages.help\nNo modo série, a porta série utilizada é comunicada ao js-controller 8, que avisa quando uma porta é utilizada duas vezes",
+        "nl": "Foutrapportage via Sentry toegevoegd (uit te schakelen, zie README)\n@iobroker/adapter-core bijgewerkt naar 3.5.0, getest met js-controller 8\nBericht \"help\" toegevoegd: een beschrijving van de adapter en zijn states voor AI-agents (bijv. pi-agent), en common.supportedMessages.help\nIn seriële modus wordt de gebruikte seriële poort gemeld aan js-controller 8, dat waarschuwt wanneer een poort twee keer wordt gebruikt",
+        "fr": "Ajout de l'envoi de rapports d'erreurs via Sentry (désactivable, voir le README)\nMise à jour de @iobroker/adapter-core vers la version 3.5.0, testée avec js-controller 8\nAjout du message « help » : une description de l'adaptateur et de ses états pour les agents d'IA (par ex. pi-agent), et de common.supportedMessages.help\nEn mode série, le port série utilisé est signalé à js-controller 8, qui avertit lorsqu'un port est utilisé deux fois",
+        "it": "Aggiunto l'invio di segnalazioni di errore tramite Sentry (disattivabile, vedere il README)\n@iobroker/adapter-core aggiornato alla versione 3.5.0, testata con js-controller 8\nAggiunto il messaggio \"help\": una descrizione dell'adattatore e dei suoi stati per gli agenti di IA (ad es. pi-agent), e common.supportedMessages.help\nIn modalità seriale, la porta seriale utilizzata viene segnalata a js-controller 8, che avvisa quando una porta è usata due volte",
+        "es": "Añadido el envío de informes de errores a través de Sentry (se puede desactivar, ver el README)\n@iobroker/adapter-core actualizado a la versión 3.5.0, probada con js-controller 8\nAñadido el mensaje \"help\": una descripción del adaptador y de sus estados para agentes de IA (p. ej. pi-agent), y common.supportedMessages.help\nEn modo serie, el puerto serie utilizado se comunica a js-controller 8, que avisa cuando un puerto se usa dos veces",
+        "pl": "Dodano zgłaszanie błędów przez Sentry (można je wyłączyć, zob. README)\nZaktualizowano @iobroker/adapter-core do wersji 3.5.0, przetestowanej z js-controller 8\nDodano komunikat „help”: opis adaptera i jego stanów dla agentów AI (np. pi-agent) oraz common.supportedMessages.help\nW trybie szeregowym używany port szeregowy jest zgłaszany do js-controller 8, który ostrzega, gdy port jest używany dwukrotnie",
+        "uk": "Додано надсилання звітів про помилки через Sentry (можна вимкнути, див. README)\n@iobroker/adapter-core оновлено до версії 3.5.0, протестованої з js-controller 8\nДодано повідомлення «help»: опис адаптера та його станів для ШІ-агентів (наприклад, pi-agent), а також common.supportedMessages.help\nУ послідовному режимі використовуваний послідовний порт повідомляється js-controller 8, який попереджає, коли порт використовується двічі",
+        "zh-cn": "新增通过 Sentry 发送错误报告（可关闭，详见 README）\n@iobroker/adapter-core 已更新至 3.5.0，该版本已在 js-controller 8 上测试\n新增消息“help”：为 AI 代理（例如 pi-agent）提供适配器及其状态的说明，并新增 common.supportedMessages.help\n在串口模式下，所用的串口会报告给 js-controller 8，当某个端口被重复使用时它会发出警告"
+      },
       "0.5.6": {
         "en": "MFP: mute now works on firmware without a MUTE command. MFP72 FW 2.06 answers \"MUTE ON\" with \"[ERROR]Command not found\" and has no Mute column in STATUS, while FW 2.11 has both; the adapter now detects this per unit from its own STATUS. Without native mute it mutes by storing the volume (new state `audio.preMuteVolume`) and sending `VOL 00`, and unmute restores it. Raising the volume while muted clears the mute. Units with native mute are unchanged",
         "de": "MFP: Mute läuft jetzt auf Firmware ohne MUTE-Befehl. MFP72 FW 2.06 beantwortet MUTE ON mit „[ERROR] Command not found“ und hat keine Stummschaltspalte in STATUS, FW 2.11 beides. Der Adapter erkennt das nun pro Gerät anhand seines STATUS. Ohne native Stummschaltung speichert es das Volume (neuer Status `Audio.PremuteVolume`) und sendet `VOL 00`. Unmute stellt es wieder her. Durch Erhöhen der Lautstärke wird der Ton gelöscht. Geräte mit nativem Stumm sind unverändert",
@@ -160,6 +173,14 @@
     "dataSource": "poll",
     "adminUI": {
       "config": "json"
+    },
+    "supportedMessages": {
+      "help": true
+    },
+    "plugins": {
+      "sentry": {
+        "dsn": "https://3581371f4d37ab98b6638a248be9c8a5@o4512593849286656.ingest.de.sentry.io/4512655944056912"
+      }
     },
     "dependencies": [
       {

@@ -14,7 +14,7 @@ const { MODEL_DEFINITIONS } = require('../../lib/models');
 const SAMPLE_DIR = path.join(__dirname, '..', '..', 'protocols', 'Status Feedback');
 
 // Stream every non-empty line of a capture file through one parser and collapse
-// the emitted updates into a last-value-wins map (mirrors setStateAsync).
+// the emitted updates into a last-value-wins map (mirrors setState).
 function parseFile(modelKey, file) {
     const def = MODEL_DEFINITIONS[modelKey];
     expect(def, `model def "${modelKey}" exists`).to.be.an('object');

@@ -4,6 +4,7 @@ const utils = require('@iobroker/adapter-core');
 const net = require('node:net');
 const { MatrixStatusParser } = require('./lib/statusParser');
 const { registerUsedResource } = require('./lib/usedResources');
+const help = require('./lib/help');
 
 // Telnet IAC (Interpret As Command) constants
 const IAC = 255; // Interpret As Command
@@ -282,6 +283,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
+        this.on('message', this.onMessage.bind(this));
         this.on('unload', this.onUnload.bind(this));
     }
 
@@ -324,10 +326,10 @@ class BlustreamAdapter extends utils.Adapter {
         // Both markers are written only once the tree has actually been built. If
         // setupModelStates() throws or the instance is stopped part-way through, the
         // old values survive and the next start retries the rebuild.
-        await this.setStateAsync('info.model', this.modelDef.name, true);
-        await this.setStateAsync('info.stateSchema', STATE_SCHEMA_VERSION, true);
+        await this.setState('info.model', this.modelDef.name, true);
+        await this.setState('info.stateSchema', STATE_SCHEMA_VERSION, true);
 
-        await this.setStateAsync('info.connection', false, true);
+        await this.setState('info.connection', false, true);
 
         this.subscribeStates('*');
 
@@ -520,7 +522,7 @@ class BlustreamAdapter extends utils.Adapter {
         if (telnetState && telnetState.val !== null) {
             this.config.telnetNegotiation = !!telnetState.val;
         } else {
-            await this.setStateAsync('system.telnetNegotiation', this.config.telnetNegotiation !== false, true);
+            await this.setState('system.telnetNegotiation', this.config.telnetNegotiation !== false, true);
         }
 
         // Create output channel and states
@@ -2078,7 +2080,7 @@ class BlustreamAdapter extends utils.Adapter {
         this.socket.on('connect', () => {
             this.log.info('Connected to device via IP');
             this.connected = true;
-            this.setStateAsync('info.connection', true, true);
+            this.setState('info.connection', true, true);
             this.startPolling();
             this.processCommandQueue();
         });
@@ -2102,7 +2104,7 @@ class BlustreamAdapter extends utils.Adapter {
         this.socket.on('close', () => {
             this.log.info('Connection closed');
             this.connected = false;
-            this.setStateAsync('info.connection', false, true);
+            this.setState('info.connection', false, true);
             this.stopPolling();
             this.scheduleReconnect();
         });
@@ -2148,7 +2150,7 @@ class BlustreamAdapter extends utils.Adapter {
                 this.log.info('Serial port opened');
                 registerUsedResource(this, 'serialPort', { port: portPath, baudRate }).catch(() => {});
                 this.connected = true;
-                this.setStateAsync('info.connection', true, true);
+                this.setState('info.connection', true, true);
                 this.startPolling();
                 this.processCommandQueue();
             });
@@ -2160,14 +2162,14 @@ class BlustreamAdapter extends utils.Adapter {
             this.serialPort.on('error', err => {
                 this.log.error(`Serial port error: ${err.message}`);
                 this.connected = false;
-                this.setStateAsync('info.connection', false, true);
+                this.setState('info.connection', false, true);
                 this.scheduleReconnect();
             });
 
             this.serialPort.on('close', () => {
                 this.log.info('Serial port closed');
                 this.connected = false;
-                this.setStateAsync('info.connection', false, true);
+                this.setState('info.connection', false, true);
                 this.stopPolling();
                 this.scheduleReconnect();
             });
@@ -2304,12 +2306,12 @@ class BlustreamAdapter extends utils.Adapter {
                 // (MX44VW/AVW) prefix the divider with their telnet prompt, so allow
                 // anything before it rather than anchoring at the start of the line.
                 if (/={5,}\s*$/.test(line.trim())) {
-                    this.setStateAsync('info.rawResponse', this._responseLines.join('\n'), true);
+                    this.setState('info.rawResponse', this._responseLines.join('\n'), true);
                     this._responseLines = [];
                 } else if (this._responseLines.length > MAX_RESPONSE_LINES) {
                     // A model whose reply has no recognised terminator would otherwise
                     // grow this array for the lifetime of the instance.
-                    this.setStateAsync('info.rawResponse', this._responseLines.join('\n'), true);
+                    this.setState('info.rawResponse', this._responseLines.join('\n'), true);
                     this._responseLines = [];
                 }
                 this.processResponse(line.trim());
@@ -2319,7 +2321,7 @@ class BlustreamAdapter extends utils.Adapter {
 
     processResponse(response) {
         this.log.debug(`Received: ${response}`);
-        this.setStateAsync('info.lastReceived', response, true);
+        this.setState('info.lastReceived', response, true);
 
         // Clear command timeout on response
         if (this.commandTimeout) {
@@ -2356,7 +2358,7 @@ class BlustreamAdapter extends utils.Adapter {
             // Fixed-width status tables — parsed per model family (see lib/statusParser.js)
             const updates = this._matrixParser.feed(response, this.modelDef);
             for (const u of updates) {
-                this.setStateAsync(u.id, u.val, true);
+                this.setState(u.id, u.val, true);
             }
             return;
         }
@@ -2414,17 +2416,17 @@ class BlustreamAdapter extends utils.Adapter {
         if ((m = line.match(/Set output (\d+) connect from input (\d+)/i))) {
             const out = parseInt(m[1], 10);
             if (inRange(out)) {
-                this.setStateAsync(`output.${out}.source`, m[2].padStart(2, '0'), true);
+                this.setState(`output.${out}.source`, m[2].padStart(2, '0'), true);
             }
         } else if ((m = line.match(/Set output (\d+) (ON|OFF)/i))) {
             const out = parseInt(m[1], 10);
             if (inRange(out)) {
-                this.setStateAsync(`output.${out}.enabled`, m[2].toUpperCase() === 'ON', true);
+                this.setState(`output.${out}.enabled`, m[2].toUpperCase() === 'ON', true);
             }
         } else if ((m = line.match(/Set POC (ON|OFF) on output (\d+)/i))) {
             const out = parseInt(m[2], 10);
             if (inRange(out)) {
-                this.setStateAsync(`output.${out}.poc`, m[1].toUpperCase() === 'ON', true);
+                this.setState(`output.${out}.poc`, m[1].toUpperCase() === 'ON', true);
             }
         }
     }
@@ -2440,48 +2442,48 @@ class BlustreamAdapter extends utils.Adapter {
                     k => resDef[k].toUpperCase() === data.Resolution.toUpperCase(),
                 );
                 if (resCode) {
-                    this.setStateAsync('output.resolution', resCode, true);
+                    this.setState('output.resolution', resCode, true);
                 } else {
                     this.log.debug(`Unknown scaler resolution in STATUS: ${data.Resolution}`);
                 }
             }
         }
         if (data.Frequence) {
-            this.setStateAsync('output.freqMode', data.Frequence.toUpperCase(), true);
+            this.setState('output.freqMode', data.Frequence.toUpperCase(), true);
         }
 
         switch (tableType) {
             case 'Power':
                 // System row: Power, IR, Key, DBG, Beep, LCD, IR_RS232
                 if (data.Power) {
-                    this.setStateAsync('system.power', data.Power.toUpperCase() === 'ON', true);
+                    this.setState('system.power', data.Power.toUpperCase() === 'ON', true);
                 }
                 if (data.IR) {
-                    this.setStateAsync('system.ir', data.IR.toUpperCase() === 'ON', true);
+                    this.setState('system.ir', data.IR.toUpperCase() === 'ON', true);
                 }
                 if (data.Key) {
-                    this.setStateAsync('system.key', data.Key.toUpperCase() === 'ON', true);
+                    this.setState('system.key', data.Key.toUpperCase() === 'ON', true);
                 }
                 if (data.DBG) {
-                    this.setStateAsync('system.debug', data.DBG.toUpperCase() === 'ON', true);
+                    this.setState('system.debug', data.DBG.toUpperCase() === 'ON', true);
                 }
                 if (data.Beep) {
-                    this.setStateAsync('system.beep', data.Beep.toUpperCase() === 'ON', true);
+                    this.setState('system.beep', data.Beep.toUpperCase() === 'ON', true);
                 }
                 if (data.LCD) {
-                    this.setStateAsync('system.lcd', data.LCD.toUpperCase() === 'ON', true);
+                    this.setState('system.lcd', data.LCD.toUpperCase() === 'ON', true);
                 }
                 if (data.IR_RS232) {
                     // Map "Remote TX" -> "RTX", "Remote RX" -> "RRX", "Remote RX and TX" -> "BOTH"
                     const ir232Val = data.IR_RS232.toUpperCase();
                     if (ir232Val.includes('BOTH') || (ir232Val.includes('RX') && ir232Val.includes('TX'))) {
-                        this.setStateAsync('system.ir232', 'BOTH', true);
+                        this.setState('system.ir232', 'BOTH', true);
                     } else if (ir232Val.includes('TX')) {
-                        this.setStateAsync('system.ir232', 'RTX', true);
+                        this.setState('system.ir232', 'RTX', true);
                     } else if (ir232Val.includes('RX')) {
-                        this.setStateAsync('system.ir232', 'RRX', true);
+                        this.setState('system.ir232', 'RRX', true);
                     } else {
-                        this.setStateAsync('system.ir232', 'OFF', true);
+                        this.setState('system.ir232', 'OFF', true);
                     }
                 }
                 break;
@@ -2508,10 +2510,10 @@ class BlustreamAdapter extends utils.Adapter {
                             VGA4: 'VGA4',
                         };
                         const source = inputMap[data.SelectInput] || data.SelectInput;
-                        this.setStateAsync(`output.${outputNum}.source`, source, true);
+                        this.setState(`output.${outputNum}.source`, source, true);
                     }
                     if (data.OutputEn && this.modelDef.hasOutputEnable) {
-                        this.setStateAsync(
+                        this.setState(
                             `output.${outputNum}.enabled`,
                             data.OutputEn.trim().toUpperCase() === 'YES',
                             true,
@@ -2521,7 +2523,7 @@ class BlustreamAdapter extends utils.Adapter {
                         const mode = data.Mode.toUpperCase();
                         const modeCode = /SPLIT|^SP$/.test(mode) ? 'SP' : /MATRIX|^MX$/.test(mode) ? 'MX' : null;
                         if (modeCode) {
-                            this.setStateAsync('output.mode', modeCode, true);
+                            this.setState('output.mode', modeCode, true);
                         } else {
                             this.log.debug(`Unknown output mode in STATUS: ${data.Mode}`);
                         }
@@ -2536,24 +2538,24 @@ class BlustreamAdapter extends utils.Adapter {
                 this._nativeMute = 'Mute' in data;
                 if (data.Volume) {
                     const vol = parseInt(data.Volume, 10);
-                    this.setStateAsync('audio.volume', vol, true);
+                    this.setState('audio.volume', vol, true);
                     if (!this._nativeMute) {
                         this.reconcileEmulatedMute(vol);
                     }
                 }
                 if (data.Mute) {
-                    this.setStateAsync('audio.mute', data.Mute.toUpperCase() === 'ON', true);
+                    this.setState('audio.mute', data.Mute.toUpperCase() === 'ON', true);
                 }
                 if (data.ScalerAudio) {
                     const src = data.ScalerAudio.toUpperCase().trim();
-                    this.setStateAsync('audio.source', src === 'ORGINAL' ? 'ORG' : 'ANA', true);
+                    this.setState('audio.source', src === 'ORGINAL' ? 'ORG' : 'ANA', true);
                 }
                 break;
 
             case 'ScalerBypass':
                 // Bypass row: ScalerBypass, Resolution, Frequence
                 if (data.ScalerBypass) {
-                    this.setStateAsync('output.bypass', data.ScalerBypass.toUpperCase() === 'ON', true);
+                    this.setState('output.bypass', data.ScalerBypass.toUpperCase() === 'ON', true);
                 }
                 break;
 
@@ -2562,10 +2564,10 @@ class BlustreamAdapter extends utils.Adapter {
                 if (data.ScalerAspect) {
                     const arMap = { FULLSCREEN: '00', KEEPASPECTRATIO: '01', '16:9': '02', '4:3': '03' };
                     const arVal = arMap[data.ScalerAspect.toUpperCase().replace(/\s+/g, '')] || '00';
-                    this.setStateAsync('output.aspectRatio', arVal, true);
+                    this.setState('output.aspectRatio', arVal, true);
                 }
                 if (data.OSD) {
-                    this.setStateAsync('system.osd', data.OSD.toUpperCase() === 'ON', true);
+                    this.setState('system.osd', data.OSD.toUpperCase() === 'ON', true);
                 }
                 for (const [col, id] of [
                     ['ZoomOut', 'output.zoom'],
@@ -2576,7 +2578,7 @@ class BlustreamAdapter extends utils.Adapter {
                         if (step === null) {
                             this.log.debug(`Unknown ${col} value in STATUS: ${data[col]}`);
                         } else {
-                            this.setStateAsync(id, step, true);
+                            this.setState(id, step, true);
                         }
                     }
                 }
@@ -2594,84 +2596,84 @@ class BlustreamAdapter extends utils.Adapter {
         if (response.includes('Power:')) {
             const match = response.match(/Power:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.power', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.power', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('IR:') && !response.includes('IR232:')) {
             const match = response.match(/\bIR:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.ir', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.ir', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('KEY:')) {
             const match = response.match(/KEY:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.key', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.key', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('BEEP:')) {
             const match = response.match(/BEEP:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.beep', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.beep', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('LCD:')) {
             const match = response.match(/LCD:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.lcd', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.lcd', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('OSD:')) {
             const match = response.match(/OSD:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.osd', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.osd', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('DBG:')) {
             const match = response.match(/DBG:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.debug', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.debug', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('AUTO:')) {
             const match = response.match(/AUTO:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('system.autoSwitch', match[1].toUpperCase() === 'ON', true);
+                this.setState('system.autoSwitch', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('MUTE:')) {
             const match = response.match(/MUTE:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('audio.mute', match[1].toUpperCase() === 'ON', true);
+                this.setState('audio.mute', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('VOL:')) {
             const match = response.match(/VOL:\s*(\d+)/i);
             if (match) {
-                this.setStateAsync('audio.volume', parseInt(match[1], 10), true);
+                this.setState('audio.volume', parseInt(match[1], 10), true);
             }
         }
 
         if (response.includes('BYP:')) {
             const match = response.match(/BYP:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('output.bypass', match[1].toUpperCase() === 'ON', true);
+                this.setState('output.bypass', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('IR232:')) {
             const match = response.match(/IR232:\s*(OFF|RRX|RTX|BOTH)/i);
             if (match) {
-                this.setStateAsync('system.ir232', match[1].toUpperCase(), true);
+                this.setState('system.ir232', match[1].toUpperCase(), true);
             }
         }
 
@@ -2682,7 +2684,7 @@ class BlustreamAdapter extends utils.Adapter {
             // Bound to the model's outputs: an echo of the route-all form (OUT 00 FR yy)
             // or an out-of-range index would otherwise create a state with no object.
             if (output >= 1 && output <= this.modelDef.outputs) {
-                this.setStateAsync(`output.${output}.source`, outMatch[2], true);
+                this.setState(`output.${output}.source`, outMatch[2], true);
             }
         }
 
@@ -2690,63 +2692,63 @@ class BlustreamAdapter extends utils.Adapter {
         const outEnMatch = response.match(/OUT\s*(\d+):\s*(ON|OFF)/i);
         if (outEnMatch) {
             const output = parseInt(outEnMatch[1], 10);
-            this.setStateAsync(`output.${output}.enabled`, outEnMatch[2].toUpperCase() === 'ON', true);
+            this.setState(`output.${output}.enabled`, outEnMatch[2].toUpperCase() === 'ON', true);
         }
 
         if (response.includes('Mode:')) {
             const match = response.match(/Mode:\s*(SP|MX|Splitter|Matrix)/i);
             if (match) {
                 const mode = match[1].toUpperCase();
-                this.setStateAsync('output.mode', mode === 'SPLITTER' ? 'SP' : mode === 'MATRIX' ? 'MX' : mode, true);
+                this.setState('output.mode', mode === 'SPLITTER' ? 'SP' : mode === 'MATRIX' ? 'MX' : mode, true);
             }
         }
 
         if (response.includes('RES:')) {
             const match = response.match(/RES:\s*(\d+)/i);
             if (match) {
-                this.setStateAsync('output.resolution', match[1].padStart(2, '0'), true);
+                this.setState('output.resolution', match[1].padStart(2, '0'), true);
             }
         }
 
         if (response.includes('AR:')) {
             const match = response.match(/AR:\s*(\d+)/i);
             if (match) {
-                this.setStateAsync('output.aspectRatio', match[1].padStart(2, '0'), true);
+                this.setState('output.aspectRatio', match[1].padStart(2, '0'), true);
             }
         }
 
         if (response.includes('MIC VOL:')) {
             const match = response.match(/MIC VOL:\s*(\d+)/i);
             if (match) {
-                this.setStateAsync('microphone.volume', parseInt(match[1], 10), true);
+                this.setState('microphone.volume', parseInt(match[1], 10), true);
             }
         }
 
         if (response.includes('MIC MUTE:')) {
             const match = response.match(/MIC MUTE:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('microphone.mute', match[1].toUpperCase() === 'ON', true);
+                this.setState('microphone.mute', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('MIC MIX:')) {
             const match = response.match(/MIC MIX:\s*(ON|BGO|MICO)/i);
             if (match) {
-                this.setStateAsync('microphone.mixMode', match[1].toUpperCase(), true);
+                this.setState('microphone.mixMode', match[1].toUpperCase(), true);
             }
         }
 
         if (response.includes('DHCP:')) {
             const match = response.match(/DHCP:\s*(ON|OFF)/i);
             if (match) {
-                this.setStateAsync('network.dhcp', match[1].toUpperCase() === 'ON', true);
+                this.setState('network.dhcp', match[1].toUpperCase() === 'ON', true);
             }
         }
 
         if (response.includes('IP:') && !response.includes('DHCP')) {
             const match = response.match(/IP:\s*(\d+\.\d+\.\d+\.\d+)/i);
             if (match) {
-                this.setStateAsync('network.ip', match[1], true);
+                this.setState('network.ip', match[1], true);
             }
         }
     }
@@ -2833,7 +2835,7 @@ class BlustreamAdapter extends utils.Adapter {
         // readable, which would otherwise expose the write-only wifi.password value.
         const loggedCommand = command.replace(/^(WIFI\s+PASS\s+).*/i, '$1***');
         this.log.debug(`Sending command: ${loggedCommand}`);
-        this.setStateAsync('info.lastSent', loggedCommand, true);
+        this.setState('info.lastSent', loggedCommand, true);
 
         const cmdWithCR = `${command}\r`;
 
@@ -2874,7 +2876,7 @@ class BlustreamAdapter extends utils.Adapter {
             const vol = cur && typeof cur.val === 'number' ? cur.val : 0;
             // Muting an already-silent unit must not overwrite the level to come back to.
             if (vol > 0) {
-                await this.setStateAsync('audio.preMuteVolume', vol, true);
+                await this.setState('audio.preMuteVolume', vol, true);
             }
             this._emulatedMuted = true;
             this._emulatedMuteAt = Date.now();
@@ -2887,7 +2889,7 @@ class BlustreamAdapter extends utils.Adapter {
             this.sendCommand(`VOL ${String(vol).padStart(2, '0')}`);
             this.log.info(`Unmute (emulated): VOL ${vol}`);
         }
-        await this.setStateAsync('audio.mute', on, true);
+        await this.setState('audio.mute', on, true);
     }
 
     /**
@@ -2905,7 +2907,7 @@ class BlustreamAdapter extends utils.Adapter {
         if (this._emulatedMuted && vol > 0 && Date.now() - this._emulatedMuteAt > EMULATED_MUTE_GRACE_MS) {
             this.log.info(`Volume is ${vol} while emulated-muted — clearing mute`);
             this._emulatedMuted = false;
-            await this.setStateAsync('audio.mute', false, true);
+            await this.setState('audio.mute', false, true);
         }
     }
 
@@ -3203,7 +3205,7 @@ class BlustreamAdapter extends utils.Adapter {
                 // is over. Native mute is independent of volume and is left alone.
                 if (this._nativeMute === false && this._emulatedMuted && Number(state.val) > 0) {
                     this._emulatedMuted = false;
-                    this.setStateAsync('audio.mute', false, true);
+                    this.setState('audio.mute', false, true);
                 }
                 break;
 
@@ -3422,6 +3424,34 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         this.sendCommand(`WIFI FREQ ${freq} CH ${channel}`);
+    }
+
+    /**
+     * Answers messages sent with sendTo. Only "help" (for AI agents) exists; the device is
+     * controlled through states. Works without a configured or reachable device.
+     *
+     * @param {ioBroker.Message} obj the received message
+     */
+    onMessage(obj) {
+        if (typeof obj !== 'object' || !obj.command) {
+            return;
+        }
+
+        /** @param {Record<string, unknown>} answer the reply to the sender */
+        const respond = answer => {
+            if (obj.callback) {
+                this.sendTo(obj.from, obj.command, answer, obj.callback);
+            }
+        };
+
+        switch (obj.command) {
+            case 'help':
+                respond({ help: help.HELP, commands: help.COMMANDS });
+                break;
+            default:
+                respond({ error: `Unknown command: ${obj.command}` });
+                break;
+        }
     }
 
     onUnload(callback) {
