@@ -78,7 +78,7 @@ Select your specific Blustream device model from the dropdown. The adapter will 
 ### Polling
 
 - **Polling Interval**: How often to query the device for status updates (in milliseconds, default: 30000)
-- **Reconnect Interval**: Time between reconnection attempts if connection is lost (in milliseconds, default: 10000)
+- **Reconnect Interval**: Wait before the first reconnection attempt after the connection is lost (in milliseconds, default: 10000). While the device stays unreachable the wait doubles, up to 5 minutes
 
 ## States and Controls
 
@@ -166,7 +166,7 @@ Enable debug logging in the ioBroker admin to see detailed communication with th
 * (Alan Paris) info.connection now shows whether the device answers: it turns false after 2 unanswered STATUS polls, e.g. when a switcher behind an IP-to-RS232 converter is switched off
 * (Alan Paris) Reconnecting backs off up to 5 minutes while the device is unreachable, and an outage is logged once instead of every 10 seconds
 * (Alan Paris) Fixed: with a polling interval over 30 seconds the connection was cut and rebuilt every 30 seconds
-* (Alan Paris) Changing the device model no longer deletes the history and logging settings (common.custom) of the states
+* (Alan Paris) Changing the device model no longer deletes the history and logging settings (common.custom) and Alexa/Google names (common.smartName) of the states
 * (Alan Paris) Corrected roles: audio.preMuteVolume and the SW42DA audio.volume are value.volume, input.N.edidCopyFrom is readable
 
 ### 0.5.6 (2026-10-15)

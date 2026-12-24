@@ -389,8 +389,8 @@ class BlustreamAdapter extends utils.Adapter {
 
     /**
      * Creates an object of the model's state tree. Normally an existing object is left alone; in a
-     * rebuild (model change or schema bump) it is replaced by the current definition, keeping the
-     * user's common.custom (history, InfluxDB, SQL ...).
+     * rebuild (model change or schema bump) it is replaced by the current definition, keeping what
+     * the user set on it: common.custom (history, InfluxDB, SQL ...) and common.smartName (iot).
      *
      * @param {string} id the id relative to the instance
      * @param {ioBroker.SettableObject} obj the object definition
@@ -402,9 +402,14 @@ class BlustreamAdapter extends utils.Adapter {
             return;
         }
         const old = await this.getObjectAsync(id);
+        const kept = {};
         if (old && old.common && old.common.custom && Object.keys(old.common.custom).length) {
-            obj.common = { ...obj.common, custom: old.common.custom };
+            kept.custom = old.common.custom;
         }
+        if (old && old.common && old.common.smartName !== undefined) {
+            kept.smartName = old.common.smartName;
+        }
+        obj.common = { ...obj.common, ...kept };
         await this.setObject(id, obj);
     }
 
@@ -2322,7 +2327,10 @@ class BlustreamAdapter extends utils.Adapter {
             this.commandTimeout = null;
         }
         this.currentCommand = null;
-        this._deviceAnswering = null;
+        // false (not null) after a device that answered, so its return is logged at info
+        if (this._deviceAnswering) {
+            this._deviceAnswering = false;
+        }
         this._missedPolls = 0;
         this.setState('info.connection', false, true);
         this.scheduleReconnect();

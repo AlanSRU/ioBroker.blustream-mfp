@@ -103,6 +103,16 @@ describe('connection liveness', () => {
         expect(logs.some(l => l[0] === 'info' && l[1] === 'Device is answering again')).to.equal(true);
     });
 
+    it('logs the return of a device after the connection was lost', () => {
+        const { adapter, states, logs } = makeAdapter();
+        adapter.markDeviceAnswering();
+        adapter.connectionLost();
+        expect(states['info.connection']).to.equal(false);
+        adapter.markDeviceAnswering();
+        expect(states['info.connection']).to.equal(true);
+        expect(logs.some(l => l[0] === 'info' && l[1] === 'Device is answering again')).to.equal(true);
+    });
+
     it('does not count a single lost answer', () => {
         const { adapter, states, timers } = makeAdapter();
         adapter.markDeviceAnswering();
@@ -201,12 +211,15 @@ describe('model rebuild', () => {
 
     const history = { 'history.0': { enabled: true } };
 
-    it('replaces the objects the new model creates and keeps their common.custom', async () => {
+    it('replaces the objects the new model creates and keeps common.custom and common.smartName', async () => {
+        const smartName = { en: 'Projector switcher', smartType: 'SWITCH' };
         const { db } = await rebuild({
-            'system.power': { type: 'state', common: { role: 'state', name: 'old', custom: history } },
+            'system.power': { type: 'state', common: { role: 'state', name: 'old', custom: history, smartName } },
         });
         expect(db['system.power'].common.role).to.equal('switch.power');
         expect(db['system.power'].common.custom).to.deep.equal(history);
+        expect(db['system.power'].common.smartName).to.deep.equal(smartName);
+        expect(db['system.power'].common.name).to.not.equal('old');
     });
 
     it('deletes objects the new model no longer creates, but keeps those with common.custom', async () => {

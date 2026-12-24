@@ -36,7 +36,7 @@
     "Reconnect Interval (ms)": "重连间隔（毫秒）",
     "Serial Port": "串口",
     "TCP Port": "TCP端口",
-    "Time between reconnection attempts (default: 10000ms)": "重新连接尝试之间的时间（默认值：10000ms）",
+    "Wait before the first reconnection attempt; it doubles while the device stays unreachable, up to 5 minutes (default: 10000ms)": "首次重新连接前的等待时间；设备无法访问期间该时间会加倍，最长 5 分钟（默认：10000 毫秒）",
     "Timing Settings": "时间设置",
     "WMF51 (Wireless Presenter)": "WMF51（无线演示器）",
     "WMF51: Wireless presentation, 1 HDMI out (4K), multiview up to 4 windows, WiFi hotspot, dual LAN. Built-in TCP control.": "WMF51：无线演示、1 个 HDMI 输出 (4K)、最多 4 个窗口的多视图、WiFi 热点、双 LAN。内置TCP控制。",

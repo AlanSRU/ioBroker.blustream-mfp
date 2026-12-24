@@ -290,7 +290,7 @@
             "min": 5000,
             "max": 60000,
             "step": 1000,
-            "help": "Time between reconnection attempts (default: 10000ms)",
+            "help": "Wait before the first reconnection attempt; it doubles while the device stays unreachable, up to 5 minutes (default: 10000ms)",
             "xs": 12,
             "sm": 12,
             "md": 6,
