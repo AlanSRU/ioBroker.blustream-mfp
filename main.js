@@ -73,21 +73,32 @@ const CEC_INPUT_ACTIONS = {
 
 // Bump whenever the shape of the model-driven state tree changes in a way that
 // existing installs must pick up (new states, changed common.states enum lists,
-// renamed paths). Every object is created with setObjectNotExistsAsync, which
-// never rewrites an object that already exists, so a version bump is the only
-// way a running instance rebuilds its tree. Stored in info.stateSchema.
+// renamed paths, changed roles). Outside a rebuild ensureObject() never rewrites
+// an object that already exists, so a version bump is the only way a running
+// instance rebuilds its tree. Stored in info.stateSchema.
 //
 // 2 — 0.5.2: forced rebuild. Until 0.5.2 the model-change purge never ran
 //     (info.model was overwritten before it was compared), so installs that
 //     switched model kept the previous model's states — e.g. an MFP112 left with
 //     the default MFP72 input list, missing HDBaseT on output.N.source.
-const STATE_SCHEMA_VERSION = 2;
+// 3 — 0.5.7: corrected roles (audio.preMuteVolume and the SW42DA audio.volume are
+//     value.volume, input.N.edidCopyFrom is readable). Since 0.5.7 a rebuild
+//     rewrites the objects and keeps common.custom instead of deleting them.
+const STATE_SCHEMA_VERSION = 3;
 
 // Upper bound on the lines buffered for info.rawResponse. A model whose reply
 // carries no recognised terminator would otherwise accumulate lines for the
 // lifetime of the instance; flushing at this size keeps the state useful and the
 // memory bounded. A full 16x16 STATUS reply is well under this.
 const MAX_RESPONSE_LINES = 200;
+
+// info.connection turns false after this many STATUS polls in a row get no answer
+// (the transport can stay up while the device is off, e.g. behind an IP-to-RS232
+// converter). Two, so a single lost reply does not flap it.
+const MISSED_POLLS_OFFLINE = 2;
+
+// Upper bound of the reconnect backoff while the device stays unreachable.
+const RECONNECT_MAX_MS = 300000;
 
 // Map a STATUS ZoomOut/Overscan cell to the output.zoom / output.overscan step
 // (0 = none, 1 = 2% … 8 = 16%, matching OUT ZOOM/SCAN mm). The device prints "No"
@@ -106,10 +117,10 @@ function scalerStep(cell) {
     return Number.isInteger(step) && step >= 0 && step <= 8 ? step : null;
 }
 
-// Union of every state path any supported model creates. Used only to purge
-// orphaned objects when the configured model changes (each entry is deleted
-// recursively). Keep this in sync with the setObjectNotExistsAsync calls in
-// setupModelStates(); do not list states that are never created.
+// Union of every state path any supported model creates: the model-driven tree.
+// After a rebuild, removeStaleObjects() deletes the objects at or below these paths
+// that the current model no longer creates (unless they carry common.custom). Keep
+// this in sync with the ensureObject calls in createModelObjects().
 const ALL_MODEL_STATES = [
     'system',
     'system.power',
@@ -131,9 +142,8 @@ const ALL_MODEL_STATES = [
     'system.reboot',
     'output',
     // Per-output channels + every state any model attaches to them, for outputs
-    // 1..16 (largest matrix is 16x16: PRO16HBT / CUSTOMPRO-HUB16). Deleting
-    // `output.N` recursively also removes its children, but listing them keeps
-    // the purge explicit and order-independent.
+    // 1..16 (largest matrix is 16x16: PRO16HBT / CUSTOMPRO-HUB16). `output.N`
+    // alone already covers its children; listing them keeps the tree explicit.
     ...Array.from({ length: 16 }, (_, k) => k + 1).flatMap(i => [
         `output.${i}`,
         `output.${i}.source`,
@@ -280,6 +290,14 @@ class BlustreamAdapter extends utils.Adapter {
         this._nativeMute = null;
         this._emulatedMuted = null; // null = not yet read back from audio.mute
         this._emulatedMuteAt = 0;
+        // Liveness: info.connection is true only while the device answers. null = no answer yet
+        // on this connection, false = it stopped answering (logged once).
+        this._deviceAnswering = null;
+        this._missedPolls = 0;
+        // Failed connection attempts since the device last answered: drives the reconnect
+        // backoff and demotes repeated connection messages to debug.
+        this._connectFailures = 0;
+        this._lastError = '';
 
         this.on('ready', this.onReady.bind(this));
         this.on('stateChange', this.onStateChange.bind(this));
@@ -348,7 +366,11 @@ class BlustreamAdapter extends utils.Adapter {
         const modelChanged = lastModel !== def.name;
         const schemaStale = lastSchema !== STATE_SCHEMA_VERSION;
 
-        if (modelChanged || schemaStale) {
+        // In a rebuild, ensureObject() rewrites every object of the current model (keeping
+        // common.custom) and removeStaleObjects() then deletes the ones no longer created.
+        this._rebuild = modelChanged || schemaStale;
+        this._createdIds = new Set();
+        if (this._rebuild) {
             if (schemaStale && !modelChanged) {
                 this.log.info(
                     `State schema ${lastSchema} is older than ${STATE_SCHEMA_VERSION}, recreating states for ${def.name}`,
@@ -356,23 +378,88 @@ class BlustreamAdapter extends utils.Adapter {
             } else {
                 this.log.info(`Model changed from ${lastModel || 'none'} to ${def.name}, recreating states`);
             }
-            for (const statePath of ALL_MODEL_STATES) {
-                try {
-                    await this.delObjectAsync(statePath, { recursive: true });
-                } catch {
-                    // Ignore errors - state might not exist
-                }
-            }
         }
 
+        await this.createModelObjects(model, def);
+
+        if (this._rebuild) {
+            await this.removeStaleObjects();
+        }
+    }
+
+    /**
+     * Creates an object of the model's state tree. Normally an existing object is left alone; in a
+     * rebuild (model change or schema bump) it is replaced by the current definition, keeping the
+     * user's common.custom (history, InfluxDB, SQL ...).
+     *
+     * @param {string} id the id relative to the instance
+     * @param {ioBroker.SettableObject} obj the object definition
+     */
+    async ensureObject(id, obj) {
+        this._createdIds.add(id);
+        if (!this._rebuild) {
+            await this.setObjectNotExistsAsync(id, obj);
+            return;
+        }
+        const old = await this.getObjectAsync(id);
+        if (old && old.common && old.common.custom && Object.keys(old.common.custom).length) {
+            obj.common = { ...obj.common, custom: old.common.custom };
+        }
+        await this.setObject(id, obj);
+    }
+
+    /**
+     * After a rebuild: deletes the objects of the model-driven tree (ALL_MODEL_STATES) that the
+     * current model no longer creates. Objects with common.custom are kept with a warning, and so
+     * are the channels above them, so no user setting is lost silently.
+     */
+    async removeStaleObjects() {
+        const prefix = `${this.namespace}.`;
+        const inTree = rel => ALL_MODEL_STATES.some(p => rel === p || rel.startsWith(`${p}.`));
+        const objects = await this.getAdapterObjectsAsync();
+        const stale = Object.keys(objects)
+            .map(full => full.slice(prefix.length))
+            .filter(rel => inTree(rel) && !this._createdIds.has(rel))
+            // children before their channels
+            .sort((a, b) => b.split('.').length - a.split('.').length);
+        const kept = new Set(this._createdIds);
+        for (const rel of stale) {
+            const obj = objects[prefix + rel];
+            const custom = obj && obj.common && obj.common.custom;
+            if (custom && Object.keys(custom).length) {
+                this.log.warn(
+                    `Keeping ${rel}: the model ${this.modelDef.name} does not use it, but it has settings of ${Object.keys(custom).join(', ')}. Delete it by hand when they are no longer needed`,
+                );
+                kept.add(rel);
+                continue;
+            }
+            if ([...kept].some(k => k.startsWith(`${rel}.`))) {
+                kept.add(rel);
+                continue;
+            }
+            try {
+                await this.delObjectAsync(rel);
+            } catch (err) {
+                this.log.debug(`Cannot delete ${rel}: ${err.message}`);
+            }
+        }
+    }
+
+    /**
+     * Creates the state tree of the configured model.
+     *
+     * @param {string} model the configured model key
+     * @param {object} def the model definition from lib/models.js
+     */
+    async createModelObjects(model, def) {
         // Create system channel and common states
-        await this.setObjectNotExistsAsync('system', {
+        await this.ensureObject('system', {
             type: 'channel',
             common: { name: 'System Control' },
             native: {},
         });
 
-        await this.setObjectNotExistsAsync('system.power', {
+        await this.ensureObject('system.power', {
             type: 'state',
             common: {
                 role: 'switch.power',
@@ -385,7 +472,7 @@ class BlustreamAdapter extends utils.Adapter {
             native: {},
         });
 
-        await this.setObjectNotExistsAsync('system.ir', {
+        await this.ensureObject('system.ir', {
             type: 'state',
             common: {
                 role: 'switch.enable',
@@ -398,7 +485,7 @@ class BlustreamAdapter extends utils.Adapter {
             native: {},
         });
 
-        await this.setObjectNotExistsAsync('system.key', {
+        await this.ensureObject('system.key', {
             type: 'state',
             common: {
                 role: 'switch.enable',
@@ -411,7 +498,7 @@ class BlustreamAdapter extends utils.Adapter {
             native: {},
         });
 
-        await this.setObjectNotExistsAsync('system.lcd', {
+        await this.ensureObject('system.lcd', {
             type: 'state',
             common: {
                 role: 'switch.enable',
@@ -424,7 +511,7 @@ class BlustreamAdapter extends utils.Adapter {
             native: {},
         });
 
-        await this.setObjectNotExistsAsync('system.osd', {
+        await this.ensureObject('system.osd', {
             type: 'state',
             common: {
                 role: 'switch.enable',
@@ -439,7 +526,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Model-specific system states
         if (def.hasBeep) {
-            await this.setObjectNotExistsAsync('system.beep', {
+            await this.ensureObject('system.beep', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -454,7 +541,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         if (def.hasDebug) {
-            await this.setObjectNotExistsAsync('system.debug', {
+            await this.ensureObject('system.debug', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -469,7 +556,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         if (def.hasAutoSwitch) {
-            await this.setObjectNotExistsAsync('system.autoSwitch', {
+            await this.ensureObject('system.autoSwitch', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -484,7 +571,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         if (def.hasIR232) {
-            await this.setObjectNotExistsAsync('system.ir232', {
+            await this.ensureObject('system.ir232', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -505,7 +592,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         // Telnet IAC negotiation toggle (runtime-changeable)
-        await this.setObjectNotExistsAsync('system.telnetNegotiation', {
+        await this.ensureObject('system.telnetNegotiation', {
             type: 'state',
             common: {
                 role: 'switch.enable',
@@ -526,7 +613,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         // Create output channel and states
-        await this.setObjectNotExistsAsync('output', {
+        await this.ensureObject('output', {
             type: 'channel',
             common: { name: 'Output Control' },
             native: {},
@@ -534,7 +621,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Create output states for each output
         for (let i = 1; i <= def.outputs; i++) {
-            await this.setObjectNotExistsAsync(`output.${i}`, {
+            await this.ensureObject(`output.${i}`, {
                 type: 'channel',
                 common: { name: `Output ${i}` },
                 native: {},
@@ -546,7 +633,7 @@ class BlustreamAdapter extends utils.Adapter {
                 sources = { ...sources, ...def.output2ExtraInputs };
             }
 
-            await this.setObjectNotExistsAsync(`output.${i}.source`, {
+            await this.ensureObject(`output.${i}.source`, {
                 type: 'state',
                 common: {
                     role: 'media.input',
@@ -561,7 +648,7 @@ class BlustreamAdapter extends utils.Adapter {
             });
 
             if (def.hasOutputEnable) {
-                await this.setObjectNotExistsAsync(`output.${i}.enabled`, {
+                await this.ensureObject(`output.${i}.enabled`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -581,7 +668,7 @@ class BlustreamAdapter extends utils.Adapter {
         // all). Single-output switches (SW-series) don't need it, and the KVM
         // matrix (noAllSource) has no "all hosts" route form.
         if (def.isMatrix && def.outputs > 1 && !def.noAllSource) {
-            await this.setObjectNotExistsAsync('output.allSource', {
+            await this.ensureObject('output.allSource', {
                 type: 'state',
                 common: {
                     role: 'media.input',
@@ -600,12 +687,12 @@ class BlustreamAdapter extends utils.Adapter {
         // and multi-view-window routing reuse output.N.source (OUT xx FR yy); these
         // states add the mode switch, VW source, bezel and multi-view audio.
         if (def.hasVideoWall) {
-            await this.setObjectNotExistsAsync('videowall', {
+            await this.ensureObject('videowall', {
                 type: 'channel',
                 common: { name: 'Video Wall / Multi-View' },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('videowall.mode', {
+            await this.ensureObject('videowall.mode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -629,7 +716,7 @@ class BlustreamAdapter extends utils.Adapter {
                 },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('videowall.vwSource', {
+            await this.ensureObject('videowall.vwSource', {
                 type: 'state',
                 common: {
                     role: 'media.input',
@@ -642,7 +729,7 @@ class BlustreamAdapter extends utils.Adapter {
                 },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('videowall.audioSource', {
+            await this.ensureObject('videowall.audioSource', {
                 type: 'state',
                 common: {
                     role: 'media.input',
@@ -663,7 +750,7 @@ class BlustreamAdapter extends utils.Adapter {
                     ['bezelTop', 'Top', 'VCT'],
                     ['bezelBottom', 'Bottom', 'VCB'],
                 ]) {
-                    await this.setObjectNotExistsAsync(`output.${i}.${edge[0]}`, {
+                    await this.ensureObject(`output.${i}.${edge[0]}`, {
                         type: 'state',
                         common: {
                             role: 'level',
@@ -685,19 +772,19 @@ class BlustreamAdapter extends utils.Adapter {
         // matrices), CEC input actions (HMX-18G / SW41HDBT), audio embed (Pro).
         if (def.hasVGAInputs || def.hasEDID || def.hasCECActions || def.hasAudioEmbed) {
             const inCount = def.inputCount || Object.keys(def.inputs || {}).length;
-            await this.setObjectNotExistsAsync('input', {
+            await this.ensureObject('input', {
                 type: 'channel',
                 common: { name: 'Inputs' },
                 native: {},
             });
             for (let i = 1; i <= inCount; i++) {
-                await this.setObjectNotExistsAsync(`input.${i}`, {
+                await this.ensureObject(`input.${i}`, {
                     type: 'channel',
                     common: { name: `Input ${i}` },
                     native: {},
                 });
                 if (def.hasVGAInputs) {
-                    await this.setObjectNotExistsAsync(`input.${i}.type`, {
+                    await this.ensureObject(`input.${i}.type`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -712,7 +799,7 @@ class BlustreamAdapter extends utils.Adapter {
                     });
                 }
                 if (def.hasEDID) {
-                    await this.setObjectNotExistsAsync(`input.${i}.edidProfile`, {
+                    await this.ensureObject(`input.${i}.edidProfile`, {
                         type: 'state',
                         common: {
                             role: 'level',
@@ -726,13 +813,13 @@ class BlustreamAdapter extends utils.Adapter {
                         },
                         native: {},
                     });
-                    await this.setObjectNotExistsAsync(`input.${i}.edidCopyFrom`, {
+                    await this.ensureObject(`input.${i}.edidCopyFrom`, {
                         type: 'state',
                         common: {
                             role: 'level',
                             name: `Input ${i} EDID Copy From Output (0 = off)`,
                             type: 'number',
-                            read: false,
+                            read: true,
                             write: true,
                             def: 0,
                             min: 0,
@@ -742,7 +829,7 @@ class BlustreamAdapter extends utils.Adapter {
                     });
                 }
                 if (def.hasCECActions) {
-                    await this.setObjectNotExistsAsync(`input.${i}.cecEnabled`, {
+                    await this.ensureObject(`input.${i}.cecEnabled`, {
                         type: 'state',
                         common: {
                             role: 'switch.enable',
@@ -754,7 +841,7 @@ class BlustreamAdapter extends utils.Adapter {
                         },
                         native: {},
                     });
-                    await this.setObjectNotExistsAsync(`input.${i}.cecAction`, {
+                    await this.ensureObject(`input.${i}.cecAction`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -769,7 +856,7 @@ class BlustreamAdapter extends utils.Adapter {
                     });
                 }
                 if (def.hasAudioEmbed) {
-                    await this.setObjectNotExistsAsync(`input.${i}.audioEmbed`, {
+                    await this.ensureObject(`input.${i}.audioEmbed`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -793,7 +880,7 @@ class BlustreamAdapter extends utils.Adapter {
         if (def.hasCECActions || def.hasAudioMatrix || def.hasAudioEmbed) {
             for (let i = 1; i <= def.outputs; i++) {
                 if (def.hasCECActions) {
-                    await this.setObjectNotExistsAsync(`output.${i}.cecEnabled`, {
+                    await this.ensureObject(`output.${i}.cecEnabled`, {
                         type: 'state',
                         common: {
                             role: 'switch.enable',
@@ -805,7 +892,7 @@ class BlustreamAdapter extends utils.Adapter {
                         },
                         native: {},
                     });
-                    await this.setObjectNotExistsAsync(`output.${i}.cecAction`, {
+                    await this.ensureObject(`output.${i}.cecAction`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -820,7 +907,7 @@ class BlustreamAdapter extends utils.Adapter {
                     });
                 }
                 if (def.hasAudioMatrix) {
-                    await this.setObjectNotExistsAsync(`output.${i}.audioSource`, {
+                    await this.ensureObject(`output.${i}.audioSource`, {
                         type: 'state',
                         common: {
                             role: 'media.input',
@@ -833,7 +920,7 @@ class BlustreamAdapter extends utils.Adapter {
                         },
                         native: {},
                     });
-                    await this.setObjectNotExistsAsync(`output.${i}.audioVolume`, {
+                    await this.ensureObject(`output.${i}.audioVolume`, {
                         type: 'state',
                         common: {
                             role: 'level.volume',
@@ -847,7 +934,7 @@ class BlustreamAdapter extends utils.Adapter {
                         },
                         native: {},
                     });
-                    await this.setObjectNotExistsAsync(`output.${i}.arcMode`, {
+                    await this.ensureObject(`output.${i}.arcMode`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -862,7 +949,7 @@ class BlustreamAdapter extends utils.Adapter {
                     });
                 }
                 if (def.hasAudioMatrix || def.hasAudioEmbed) {
-                    await this.setObjectNotExistsAsync(`output.${i}.audioMute`, {
+                    await this.ensureObject(`output.${i}.audioMute`, {
                         type: 'state',
                         common: {
                             role: 'media.mute',
@@ -881,7 +968,7 @@ class BlustreamAdapter extends utils.Adapter {
         // Output mode (splitter/matrix) - for MFP72/MFP112. True crosspoint
         // matrices (C66/C88) have no SP/MX toggle, so exclude them.
         if (!def.hasAutoSwitch && !def.isMatrix) {
-            await this.setObjectNotExistsAsync('output.mode', {
+            await this.ensureObject('output.mode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -901,7 +988,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Bypass mode (MFP112 only)
         if (def.hasBypass) {
-            await this.setObjectNotExistsAsync('output.bypass', {
+            await this.ensureObject('output.bypass', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -918,7 +1005,7 @@ class BlustreamAdapter extends utils.Adapter {
         // Resolution + frequency mode (scaling models only — crosspoint matrices
         // C66/C88 have no scaler and do not implement OUT RES / OUT FREQ).
         if (!def.isMatrix) {
-            await this.setObjectNotExistsAsync('output.resolution', {
+            await this.ensureObject('output.resolution', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -932,7 +1019,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('output.freqMode', {
+            await this.ensureObject('output.freqMode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -952,7 +1039,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Aspect ratio, zoom, overscan (MFP72/MFP112)
         if (def.hasAspectRatio) {
-            await this.setObjectNotExistsAsync('output.aspectRatio', {
+            await this.ensureObject('output.aspectRatio', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -973,7 +1060,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         if (def.hasZoom) {
-            await this.setObjectNotExistsAsync('output.zoom', {
+            await this.ensureObject('output.zoom', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1001,7 +1088,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
 
         if (def.hasOverscan) {
-            await this.setObjectNotExistsAsync('output.overscan', {
+            await this.ensureObject('output.overscan', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1032,13 +1119,13 @@ class BlustreamAdapter extends utils.Adapter {
         // have no audio processing path and do not implement VOL/MUTE/AUD.
         if (!def.isMatrix) {
             // Audio channel
-            await this.setObjectNotExistsAsync('audio', {
+            await this.ensureObject('audio', {
                 type: 'channel',
                 common: { name: 'Audio Control' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('audio.volume', {
+            await this.ensureObject('audio.volume', {
                 type: 'state',
                 common: {
                     role: 'level.volume',
@@ -1054,7 +1141,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('audio.mute', {
+            await this.ensureObject('audio.mute', {
                 type: 'state',
                 common: {
                     role: 'media.mute',
@@ -1070,10 +1157,10 @@ class BlustreamAdapter extends utils.Adapter {
             // Only used by firmware without a MUTE command (see EMULATED_MUTE_DEFAULT_VOLUME).
             // A state rather than a member so an adapter restart while muted still unmutes to
             // the right level.
-            await this.setObjectNotExistsAsync('audio.preMuteVolume', {
+            await this.ensureObject('audio.preMuteVolume', {
                 type: 'state',
                 common: {
-                    role: 'level.volume',
+                    role: 'value.volume',
                     name: 'Volume to restore on unmute (emulated mute only)',
                     type: 'number',
                     read: true,
@@ -1085,7 +1172,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('audio.source', {
+            await this.ensureObject('audio.source', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1104,7 +1191,7 @@ class BlustreamAdapter extends utils.Adapter {
 
             // MFP62-specific audio PCM mode
             if (model === 'mfp62') {
-                await this.setObjectNotExistsAsync('audio.pcmMode', {
+                await this.ensureObject('audio.pcmMode', {
                     type: 'state',
                     common: {
                         role: 'state',
@@ -1122,7 +1209,7 @@ class BlustreamAdapter extends utils.Adapter {
                 });
 
                 // Per-input audio for MFP62 (RX inputs)
-                await this.setObjectNotExistsAsync('audio.rx', {
+                await this.ensureObject('audio.rx', {
                     type: 'channel',
                     common: { name: 'Input Audio Settings' },
                     native: {},
@@ -1130,7 +1217,7 @@ class BlustreamAdapter extends utils.Adapter {
 
                 const rxInputNames = ['HDMI1', 'HDMI2', 'HDMI3', 'DP', 'USB-C'];
                 for (let i = 1; i <= 5; i++) {
-                    await this.setObjectNotExistsAsync(`audio.rx.input${i}`, {
+                    await this.ensureObject(`audio.rx.input${i}`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -1151,14 +1238,14 @@ class BlustreamAdapter extends utils.Adapter {
 
             // MFP112-specific per-input audio
             if (def.hasPerInputAudio) {
-                await this.setObjectNotExistsAsync('audio.hdmi', {
+                await this.ensureObject('audio.hdmi', {
                     type: 'channel',
                     common: { name: 'HDMI Input Audio Settings' },
                     native: {},
                 });
 
                 for (let i = 1; i <= 4; i++) {
-                    await this.setObjectNotExistsAsync(`audio.hdmi.input${i}`, {
+                    await this.ensureObject(`audio.hdmi.input${i}`, {
                         type: 'state',
                         common: {
                             role: 'state',
@@ -1181,13 +1268,13 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Microphone controls (MFP62 only)
         if (def.hasMicrophone) {
-            await this.setObjectNotExistsAsync('microphone', {
+            await this.ensureObject('microphone', {
                 type: 'channel',
                 common: { name: 'Microphone Control' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.volume', {
+            await this.ensureObject('microphone.volume', {
                 type: 'state',
                 common: {
                     role: 'level.volume',
@@ -1202,7 +1289,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.mute', {
+            await this.ensureObject('microphone.mute', {
                 type: 'state',
                 common: {
                     role: 'media.mute',
@@ -1215,7 +1302,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.mixMode', {
+            await this.ensureObject('microphone.mixMode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1233,7 +1320,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.autoBg', {
+            await this.ensureObject('microphone.autoBg', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1246,7 +1333,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.bgVolume', {
+            await this.ensureObject('microphone.bgVolume', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1262,7 +1349,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.bgDelay', {
+            await this.ensureObject('microphone.bgDelay', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1278,7 +1365,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.rampUp', {
+            await this.ensureObject('microphone.rampUp', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1294,7 +1381,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('microphone.rampDown', {
+            await this.ensureObject('microphone.rampDown', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1313,13 +1400,13 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Network controls (MFP62 only)
         if (def.hasNetwork) {
-            await this.setObjectNotExistsAsync('network', {
+            await this.ensureObject('network', {
                 type: 'channel',
                 common: { name: 'Network Settings' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.dhcp', {
+            await this.ensureObject('network.dhcp', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1332,7 +1419,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.ip', {
+            await this.ensureObject('network.ip', {
                 type: 'state',
                 common: {
                     role: 'text',
@@ -1345,7 +1432,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.gateway', {
+            await this.ensureObject('network.gateway', {
                 type: 'state',
                 common: {
                     role: 'text',
@@ -1358,7 +1445,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.subnet', {
+            await this.ensureObject('network.subnet', {
                 type: 'state',
                 common: {
                     role: 'text',
@@ -1371,7 +1458,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.telnetPort', {
+            await this.ensureObject('network.telnetPort', {
                 type: 'state',
                 common: {
                     role: 'info.port',
@@ -1384,7 +1471,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('network.reboot', {
+            await this.ensureObject('network.reboot', {
                 type: 'state',
                 common: {
                     role: 'button',
@@ -1401,13 +1488,13 @@ class BlustreamAdapter extends utils.Adapter {
             if (def.dualLAN) {
                 for (const lan of ['lan1', 'lan2']) {
                     const lanNum = lan === 'lan1' ? 1 : 2;
-                    await this.setObjectNotExistsAsync(`network.${lan}`, {
+                    await this.ensureObject(`network.${lan}`, {
                         type: 'channel',
                         common: { name: `LAN ${lanNum}` },
                         native: {},
                     });
 
-                    await this.setObjectNotExistsAsync(`network.${lan}.dhcp`, {
+                    await this.ensureObject(`network.${lan}.dhcp`, {
                         type: 'state',
                         common: {
                             role: 'switch.enable',
@@ -1420,7 +1507,7 @@ class BlustreamAdapter extends utils.Adapter {
                         native: {},
                     });
 
-                    await this.setObjectNotExistsAsync(`network.${lan}.ip`, {
+                    await this.ensureObject(`network.${lan}.ip`, {
                         type: 'state',
                         common: {
                             role: 'info.ip',
@@ -1433,13 +1520,13 @@ class BlustreamAdapter extends utils.Adapter {
                         native: {},
                     });
 
-                    await this.setObjectNotExistsAsync(`network.${lan}.gateway`, {
+                    await this.ensureObject(`network.${lan}.gateway`, {
                         type: 'state',
                         common: { role: 'info.ip', name: 'Gateway', type: 'string', read: true, write: false, def: '' },
                         native: {},
                     });
 
-                    await this.setObjectNotExistsAsync(`network.${lan}.subnet`, {
+                    await this.ensureObject(`network.${lan}.subnet`, {
                         type: 'state',
                         common: {
                             role: 'info.ip',
@@ -1452,7 +1539,7 @@ class BlustreamAdapter extends utils.Adapter {
                         native: {},
                     });
 
-                    await this.setObjectNotExistsAsync(`network.${lan}.tcpPort`, {
+                    await this.ensureObject(`network.${lan}.tcpPort`, {
                         type: 'state',
                         common: {
                             role: 'info.port',
@@ -1470,13 +1557,13 @@ class BlustreamAdapter extends utils.Adapter {
 
         // WiFi controls (WMF series)
         if (def.hasWifi) {
-            await this.setObjectNotExistsAsync('wifi', {
+            await this.ensureObject('wifi', {
                 type: 'channel',
                 common: { name: 'WiFi Hotspot' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('wifi.enabled', {
+            await this.ensureObject('wifi.enabled', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1489,7 +1576,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('wifi.frequency', {
+            await this.ensureObject('wifi.frequency', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1503,19 +1590,19 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('wifi.channel', {
+            await this.ensureObject('wifi.channel', {
                 type: 'state',
                 common: { role: 'state', name: 'WiFi Channel', type: 'string', read: true, write: true, def: '' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('wifi.ssid', {
+            await this.ensureObject('wifi.ssid', {
                 type: 'state',
                 common: { role: 'text', name: 'SSID', type: 'string', read: true, write: true, def: '' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('wifi.password', {
+            await this.ensureObject('wifi.password', {
                 type: 'state',
                 common: { role: 'text', name: 'Password', type: 'string', read: false, write: true, def: '' },
                 native: {},
@@ -1524,7 +1611,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Video mute (WMF/AMF series)
         if (def.hasVideoMute) {
-            await this.setObjectNotExistsAsync('system.videoMute', {
+            await this.ensureObject('system.videoMute', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1540,7 +1627,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Standby controls (WMF series)
         if (def.hasStandby) {
-            await this.setObjectNotExistsAsync('system.standbyMode', {
+            await this.ensureObject('system.standbyMode', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1553,7 +1640,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('system.standbyDelay', {
+            await this.ensureObject('system.standbyDelay', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1571,7 +1658,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // No signal standby (AMF series)
         if (def.hasNoSignalStandby) {
-            await this.setObjectNotExistsAsync('system.noSignalStandby', {
+            await this.ensureObject('system.noSignalStandby', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1584,7 +1671,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('system.noSignalDelay', {
+            await this.ensureObject('system.noSignalDelay', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1603,7 +1690,7 @@ class BlustreamAdapter extends utils.Adapter {
         // POC output. AMF series has a single global toggle; matrices (C66/C88)
         // control PoC per HDBaseT output.
         if (def.hasPOC && !def.isMatrix) {
-            await this.setObjectNotExistsAsync('system.pocOutput', {
+            await this.ensureObject('system.pocOutput', {
                 type: 'state',
                 common: {
                     role: 'switch.enable',
@@ -1618,7 +1705,7 @@ class BlustreamAdapter extends utils.Adapter {
         }
         if (def.hasPOC && def.isMatrix) {
             for (let i = 1; i <= def.outputs; i++) {
-                await this.setObjectNotExistsAsync(`output.${i}.poc`, {
+                await this.ensureObject(`output.${i}.poc`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -1645,10 +1732,10 @@ class BlustreamAdapter extends utils.Adapter {
                 ['usb.cascadeOut', 'Cascade Output (per Device)'],
                 ['usb.cascadeFrom', 'Cascade From (per Host)'],
             ]) {
-                await this.setObjectNotExistsAsync(ch[0], { type: 'channel', common: { name: ch[1] }, native: {} });
+                await this.ensureObject(ch[0], { type: 'channel', common: { name: ch[1] }, native: {} });
             }
             for (let i = 1; i <= 4; i++) {
-                await this.setObjectNotExistsAsync(`gpio.output.${i}`, {
+                await this.ensureObject(`gpio.output.${i}`, {
                     type: 'state',
                     common: {
                         role: 'text',
@@ -1660,7 +1747,7 @@ class BlustreamAdapter extends utils.Adapter {
                     },
                     native: {},
                 });
-                await this.setObjectNotExistsAsync(`gpio.input.${i}`, {
+                await this.ensureObject(`gpio.input.${i}`, {
                     type: 'state',
                     common: {
                         role: 'text',
@@ -1672,7 +1759,7 @@ class BlustreamAdapter extends utils.Adapter {
                     },
                     native: {},
                 });
-                await this.setObjectNotExistsAsync(`usb.cascadeOut.${i}`, {
+                await this.ensureObject(`usb.cascadeOut.${i}`, {
                     type: 'state',
                     common: {
                         role: 'value',
@@ -1684,7 +1771,7 @@ class BlustreamAdapter extends utils.Adapter {
                     },
                     native: {},
                 });
-                await this.setObjectNotExistsAsync(`usb.cascadeFrom.${i}`, {
+                await this.ensureObject(`usb.cascadeFrom.${i}`, {
                     type: 'state',
                     common: {
                         role: 'value',
@@ -1702,15 +1789,15 @@ class BlustreamAdapter extends utils.Adapter {
         // Dante/audio-DSP telemetry (SW42DA-V2): master volume/mute + ARC mode.
         // Read-only STATUS read-back (write commands not modelled).
         if (def.hasDanteDsp) {
-            await this.setObjectNotExistsAsync('audio', {
+            await this.ensureObject('audio', {
                 type: 'channel',
                 common: { name: 'Audio' },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('audio.volume', {
+            await this.ensureObject('audio.volume', {
                 type: 'state',
                 common: {
-                    role: 'level.volume',
+                    role: 'value.volume',
                     name: 'Master Output Volume',
                     type: 'number',
                     read: true,
@@ -1721,7 +1808,7 @@ class BlustreamAdapter extends utils.Adapter {
                 },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('audio.mute', {
+            await this.ensureObject('audio.mute', {
                 type: 'state',
                 common: {
                     role: 'media.mute',
@@ -1733,7 +1820,7 @@ class BlustreamAdapter extends utils.Adapter {
                 },
                 native: {},
             });
-            await this.setObjectNotExistsAsync('audio.arcMode', {
+            await this.ensureObject('audio.arcMode', {
                 type: 'state',
                 common: { role: 'text', name: 'ARC Mode', type: 'string', read: true, write: false, def: '' },
                 native: {},
@@ -1742,7 +1829,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Reboot command (WMF series)
         if (def.isWireless) {
-            await this.setObjectNotExistsAsync('system.reboot', {
+            await this.ensureObject('system.reboot', {
                 type: 'state',
                 common: {
                     role: 'button',
@@ -1755,7 +1842,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('commands.homeScreen', {
+            await this.ensureObject('commands.homeScreen', {
                 type: 'state',
                 common: {
                     role: 'button',
@@ -1772,7 +1859,7 @@ class BlustreamAdapter extends utils.Adapter {
         // Sidebar controls (WMF series)
         if (def.hasSidebar) {
             for (let i = 1; i <= def.outputs; i++) {
-                await this.setObjectNotExistsAsync(`output.${i}.sidebar`, {
+                await this.ensureObject(`output.${i}.sidebar`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -1789,7 +1876,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Display modes (WMF72)
         if (def.hasDisplayModes) {
-            await this.setObjectNotExistsAsync('output.displayMode', {
+            await this.ensureObject('output.displayMode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1806,7 +1893,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Layouts (WMF72)
         if (def.hasLayouts) {
-            await this.setObjectNotExistsAsync('output.layout', {
+            await this.ensureObject('output.layout', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1823,7 +1910,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Audio modes (WMF72)
         if (def.hasAudioModes) {
-            await this.setObjectNotExistsAsync('audio.mode', {
+            await this.ensureObject('audio.mode', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1837,7 +1924,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('audio.output', {
+            await this.ensureObject('audio.output', {
                 type: 'state',
                 common: {
                     role: 'state',
@@ -1855,7 +1942,7 @@ class BlustreamAdapter extends utils.Adapter {
         // Picture controls (AMF series)
         if (def.hasPictureControl) {
             for (let i = 1; i <= def.outputs; i++) {
-                await this.setObjectNotExistsAsync(`output.${i}.brightness`, {
+                await this.ensureObject(`output.${i}.brightness`, {
                     type: 'state',
                     common: {
                         role: 'level',
@@ -1870,7 +1957,7 @@ class BlustreamAdapter extends utils.Adapter {
                     native: {},
                 });
 
-                await this.setObjectNotExistsAsync(`output.${i}.contrast`, {
+                await this.ensureObject(`output.${i}.contrast`, {
                     type: 'state',
                     common: {
                         role: 'level',
@@ -1885,7 +1972,7 @@ class BlustreamAdapter extends utils.Adapter {
                     native: {},
                 });
 
-                await this.setObjectNotExistsAsync(`output.${i}.pictureMode`, {
+                await this.ensureObject(`output.${i}.pictureMode`, {
                     type: 'state',
                     common: {
                         role: 'state',
@@ -1899,7 +1986,7 @@ class BlustreamAdapter extends utils.Adapter {
                     native: {},
                 });
 
-                await this.setObjectNotExistsAsync(`output.${i}.colourTemp`, {
+                await this.ensureObject(`output.${i}.colourTemp`, {
                     type: 'state',
                     common: {
                         role: 'state',
@@ -1913,7 +2000,7 @@ class BlustreamAdapter extends utils.Adapter {
                     native: {},
                 });
 
-                await this.setObjectNotExistsAsync(`output.${i}.videoMute`, {
+                await this.ensureObject(`output.${i}.videoMute`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -1926,7 +2013,7 @@ class BlustreamAdapter extends utils.Adapter {
                     native: {},
                 });
 
-                await this.setObjectNotExistsAsync(`output.${i}.audioMix`, {
+                await this.ensureObject(`output.${i}.audioMix`, {
                     type: 'state',
                     common: {
                         role: 'state',
@@ -1944,13 +2031,13 @@ class BlustreamAdapter extends utils.Adapter {
 
         // Presets (AMF series)
         if (def.hasPresets) {
-            await this.setObjectNotExistsAsync('presets', {
+            await this.ensureObject('presets', {
                 type: 'channel',
                 common: { name: 'Presets' },
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('presets.save', {
+            await this.ensureObject('presets.save', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1965,7 +2052,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('presets.apply', {
+            await this.ensureObject('presets.apply', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1980,7 +2067,7 @@ class BlustreamAdapter extends utils.Adapter {
                 native: {},
             });
 
-            await this.setObjectNotExistsAsync('presets.clear', {
+            await this.ensureObject('presets.clear', {
                 type: 'state',
                 common: {
                     role: 'level',
@@ -1998,7 +2085,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // CEC controls (AMF series)
         if (def.hasCEC) {
-            await this.setObjectNotExistsAsync('cec', {
+            await this.ensureObject('cec', {
                 type: 'channel',
                 common: { name: 'CEC Control' },
                 native: {},
@@ -2006,7 +2093,7 @@ class BlustreamAdapter extends utils.Adapter {
 
             // Output CEC (only for outputs this model actually has)
             for (let i = 1; i <= def.outputs; i++) {
-                await this.setObjectNotExistsAsync(`output.${i}.cecEnabled`, {
+                await this.ensureObject(`output.${i}.cecEnabled`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -2022,7 +2109,7 @@ class BlustreamAdapter extends utils.Adapter {
 
             // Input CEC
             for (let i = 1; i <= 4; i++) {
-                await this.setObjectNotExistsAsync(`cec.input${i}`, {
+                await this.ensureObject(`cec.input${i}`, {
                     type: 'state',
                     common: {
                         role: 'switch.enable',
@@ -2039,7 +2126,7 @@ class BlustreamAdapter extends utils.Adapter {
 
         // VGA auto adjust command (not for MFP62 - no VGA auto adjust command)
         if (!def.hasNetwork && !def.isWireless) {
-            await this.setObjectNotExistsAsync('commands.vgaAutoAdjust', {
+            await this.ensureObject('commands.vgaAutoAdjust', {
                 type: 'state',
                 common: {
                     role: 'button',
@@ -2068,9 +2155,11 @@ class BlustreamAdapter extends utils.Adapter {
         const host = this.config.ipAddress;
         const port = this.config.ipPort || 8000;
 
-        this.log.info(`Connecting to ${host}:${port}...`);
+        this.logConn(`Connecting to ${host}:${port}...`);
 
         if (this.socket) {
+            // Detach first: the old socket's 'close' would otherwise tear down the new one
+            this.socket.removeAllListeners();
             this.socket.destroy();
             this.socket = null;
         }
@@ -2078,9 +2167,9 @@ class BlustreamAdapter extends utils.Adapter {
         this.socket = new net.Socket();
 
         this.socket.on('connect', () => {
-            this.log.info('Connected to device via IP');
+            // info.connection follows when the device answers the first STATUS
+            this.logConn('Connected to device via IP');
             this.connected = true;
-            this.setState('info.connection', true, true);
             this.startPolling();
             this.processCommandQueue();
         });
@@ -2098,28 +2187,30 @@ class BlustreamAdapter extends utils.Adapter {
         });
 
         this.socket.on('error', err => {
-            this.log.error(`Socket error: ${err.message}`);
+            this._lastError = err.message;
+            this.logConn(`Socket error: ${err.message}`, 'error');
         });
 
         this.socket.on('close', () => {
-            this.log.info('Connection closed');
-            this.connected = false;
-            this.setState('info.connection', false, true);
-            this.stopPolling();
-            this.scheduleReconnect();
+            this.logConn('Connection closed');
+            this.connectionLost();
         });
 
         this.socket.on('timeout', () => {
-            this.log.warn('Socket timeout');
+            this.logConn('Socket timeout', 'warn');
             this.socket.destroy();
         });
 
-        this.socket.setTimeout(30000);
+        // Idle timeout as a transport safeguard only: polling writes STATUS every interval,
+        // so it must be longer than the interval or it cuts every connection (liveness is
+        // judged from the STATUS answers, see markDeviceAnswering / the command timeout).
+        this.socket.setTimeout(this.pollIntervalMs() + 30000);
 
         try {
             this.socket.connect(port, host);
         } catch (err) {
-            this.log.error(`Connection error: ${err.message}`);
+            this._lastError = err.message;
+            this.logConn(`Connection error: ${err.message}`, 'error');
             this.scheduleReconnect();
         }
     }
@@ -2128,12 +2219,14 @@ class BlustreamAdapter extends utils.Adapter {
         const portPath = this.config.serialPort;
         const baudRate = this.config.serialBaudRate || 57600;
 
-        this.log.info(`Opening serial port ${portPath} at ${baudRate} baud...`);
+        this.logConn(`Opening serial port ${portPath} at ${baudRate} baud...`);
 
         try {
             const { SerialPort } = require('serialport');
 
             if (this.serialPort && this.serialPort.isOpen) {
+                // Detach first: the old port's 'close' would otherwise tear down the new one
+                this.serialPort.removeAllListeners();
                 await this.serialPort.close();
             }
 
@@ -2147,10 +2240,10 @@ class BlustreamAdapter extends utils.Adapter {
             });
 
             this.serialPort.on('open', () => {
-                this.log.info('Serial port opened');
+                this.logConn('Serial port opened');
                 registerUsedResource(this, 'serialPort', { port: portPath, baudRate }).catch(() => {});
+                // info.connection follows when the device answers the first STATUS
                 this.connected = true;
-                this.setState('info.connection', true, true);
                 this.startPolling();
                 this.processCommandQueue();
             });
@@ -2160,44 +2253,98 @@ class BlustreamAdapter extends utils.Adapter {
             });
 
             this.serialPort.on('error', err => {
-                this.log.error(`Serial port error: ${err.message}`);
-                this.connected = false;
-                this.setState('info.connection', false, true);
-                this.scheduleReconnect();
+                this._lastError = err.message;
+                this.logConn(`Serial port error: ${err.message}`, 'error');
+                this.connectionLost();
             });
 
             this.serialPort.on('close', () => {
-                this.log.info('Serial port closed');
-                this.connected = false;
-                this.setState('info.connection', false, true);
-                this.stopPolling();
-                this.scheduleReconnect();
+                this.logConn('Serial port closed');
+                this.connectionLost();
             });
 
             this.serialPort.open(err => {
                 if (err) {
-                    this.log.error(`Error opening serial port: ${err.message}`);
+                    this._lastError = err.message;
+                    this.logConn(`Error opening serial port: ${err.message}`, 'error');
                     this.scheduleReconnect();
                 }
             });
         } catch (err) {
-            this.log.error(`Serial port initialization error: ${err.message}`);
+            this._lastError = err.message;
+            this.logConn(`Serial port initialization error: ${err.message}`, 'error');
             this.scheduleReconnect();
         }
     }
 
     scheduleReconnect() {
+        // 'error' and 'close' both arrive for one failure (serial): reconnect once
         if (this.reconnectTimer) {
-            this.clearTimeout(this.reconnectTimer);
+            return;
         }
 
-        // Clamp to sane bounds (UI limits alone are not authoritative)
-        const interval = Math.min(Math.max(this.config.reconnectInterval || 10000, 5000), 60000);
-        this.log.info(`Scheduling reconnect in ${interval}ms...`);
+        // Clamp to sane bounds (UI limits alone are not authoritative), then back off
+        // exponentially while the device stays unreachable, up to 5 minutes. The count is
+        // reset only when the device answers again (markDeviceAnswering).
+        const base = Math.min(Math.max(this.config.reconnectInterval || 10000, 5000), 60000);
+        const interval = Math.min(base * 2 ** Math.min(this._connectFailures, 10), RECONNECT_MAX_MS);
+        const reason = this._lastError ? ` (${this._lastError})` : '';
+        this.logConn(`Scheduling reconnect in ${interval}ms${reason}...`);
+        this._connectFailures++;
 
         this.reconnectTimer = this.setTimeout(() => {
+            this.reconnectTimer = null;
             this.connect();
         }, interval);
+    }
+
+    /**
+     * Logs a connection message at the given level while the connection is fine or fails for the
+     * first time, and at debug while the device stays unreachable, so an outage is logged once.
+     *
+     * @param {string} msg the message
+     * @param {'info' | 'warn' | 'error'} [level] the level for the first time
+     */
+    logConn(msg, level = 'info') {
+        if (this._connectFailures === 0) {
+            this.log[level](msg);
+        } else {
+            this.log.debug(msg);
+        }
+    }
+
+    /** The transport closed or failed: stop polling, clear info.connection and reconnect. */
+    connectionLost() {
+        this.connected = false;
+        this.stopPolling();
+        if (this.commandTimeout) {
+            this.clearTimeout(this.commandTimeout);
+            this.commandTimeout = null;
+        }
+        this.currentCommand = null;
+        this._deviceAnswering = null;
+        this._missedPolls = 0;
+        this.setState('info.connection', false, true);
+        this.scheduleReconnect();
+    }
+
+    /** The device sent something: it is alive. Sets info.connection and resets the backoff. */
+    markDeviceAnswering() {
+        this._missedPolls = 0;
+        this._connectFailures = 0;
+        this._lastError = '';
+        if (this._deviceAnswering !== true) {
+            if (this._deviceAnswering === false) {
+                this.log.info('Device is answering again');
+            }
+            this._deviceAnswering = true;
+            this.setState('info.connection', true, true);
+        }
+    }
+
+    /** The polling interval in ms, clamped (UI limits alone are not authoritative). */
+    pollIntervalMs() {
+        return Math.min(Math.max(this.config.pollingInterval || 30000, 5000), 300000);
     }
 
     /**
@@ -2320,6 +2467,7 @@ class BlustreamAdapter extends utils.Adapter {
     }
 
     processResponse(response) {
+        this.markDeviceAnswering();
         this.log.debug(`Received: ${response}`);
         this.setState('info.lastReceived', response, true);
 
@@ -2758,8 +2906,7 @@ class BlustreamAdapter extends utils.Adapter {
             this.clearInterval(this.pollingTimer);
         }
 
-        // Clamp to sane bounds (UI limits alone are not authoritative)
-        const interval = Math.min(Math.max(this.config.pollingInterval || 30000, 5000), 300000);
+        const interval = this.pollIntervalMs();
 
         // Initial status request
         this.sendCommand('STATUS');
@@ -2851,7 +2998,23 @@ class BlustreamAdapter extends utils.Adapter {
             }
 
             this.commandTimeout = this.setTimeout(() => {
-                this.log.warn(`Command timeout for: ${command}`);
+                this.commandTimeout = null;
+                // Warn while the device is answering; once it is known to be silent, debug only.
+                if (this._deviceAnswering === false) {
+                    this.log.debug(`Command timeout for: ${loggedCommand}`);
+                } else {
+                    this.log.warn(`Command timeout for: ${loggedCommand}`);
+                }
+                if (command === 'STATUS') {
+                    this._missedPolls++;
+                    if (this._missedPolls >= MISSED_POLLS_OFFLINE && this._deviceAnswering !== false) {
+                        this._deviceAnswering = false;
+                        this.log.warn(
+                            `Device has not answered ${this._missedPolls} STATUS requests: info.connection is false until it answers again`,
+                        );
+                        this.setState('info.connection', false, true);
+                    }
+                }
                 this.currentCommand = null;
                 this.processCommandQueue();
             }, 5000);

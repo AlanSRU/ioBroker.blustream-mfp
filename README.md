@@ -46,6 +46,12 @@ These families also gain **EDID management** (all matrices), **CEC control** (HM
 
 For more information about Blustream products, visit [Blustream](https://www.blustream.co.uk/).
 
+## Requirements
+
+- Node.js 22 or newer
+- js-controller 6.0.11 or newer
+- admin 7.6.20 or newer
+
 ## Installation
 
 Install the adapter from the ioBroker admin interface (Adapters → search for "blustream").
@@ -157,6 +163,11 @@ Enable debug logging in the ioBroker admin to see detailed communication with th
 * (Alan Paris) Updated @iobroker/adapter-core to 3.5.0, which is tested with js-controller 8
 * (Alan Paris) Added the message "help": a description of the adapter and its states for AI agents (e.g. pi-agent), and common.supportedMessages.help
 * (@GermanBluefox) In serial mode, the used serial port is reported to js-controller 8, which warns when a port is used twice
+* (Alan Paris) info.connection now shows whether the device answers: it turns false after 2 unanswered STATUS polls, e.g. when a switcher behind an IP-to-RS232 converter is switched off
+* (Alan Paris) Reconnecting backs off up to 5 minutes while the device is unreachable, and an outage is logged once instead of every 10 seconds
+* (Alan Paris) Fixed: with a polling interval over 30 seconds the connection was cut and rebuilt every 30 seconds
+* (Alan Paris) Changing the device model no longer deletes the history and logging settings (common.custom) of the states
+* (Alan Paris) Corrected roles: audio.preMuteVolume and the SW42DA audio.volume are value.volume, input.N.edidCopyFrom is readable
 
 ### 0.5.6 (2026-10-15)
 * (Alan Paris) MFP: mute now works on firmware without a MUTE command. MFP72 FW 2.06 answers "MUTE ON" with "[ERROR]Command not found" and has no Mute column in STATUS, while FW 2.11 has both; the adapter now detects this per unit from its own STATUS. Without native mute it mutes by storing the volume (new state `audio.preMuteVolume`) and sending `VOL 00`, and unmute restores it. Raising the volume while muted clears the mute. Units with native mute are unchanged
